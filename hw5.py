@@ -31,6 +31,7 @@ import argparse
 import ast
 import csv
 import json
+import math
 import operator
 import os
 import random
@@ -55,21 +56,66 @@ INITIAL_INSTRUCTIONS = (
 
 # The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
+Reply with JSON only: {"formula": "<arithmetic expression>", "answer": <a number>}
+Use numeric literals from the report and Python arithmetic (+, -, *, /, **,
+parentheses, abs). The calculator evaluates your formula. Include a numeric
+answer as a fallback. Match row names and years to the table headers.
 Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+number (12.5 means 12.5%). Keep full precision throughout."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
     ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    One model call chooses the operands and formula. Python does the arithmetic.
     """
     reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
                 item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    parsed = parse_json(reply)
+    formula = parsed.get("formula")
+    if isinstance(formula, str) and len(formula) <= 250:
+        value = calc(formula)
+        if value is not None and math.isfinite(value):
+            return value
+    value = to_float(parsed.get("answer"))
+    return value if value is not None and math.isfinite(value) else None
+
+
+OPTIMIZER_INSTRUCTIONS = """
+Write a complete replacement for the current instructions of a financial
+table analyst. Infer the desk's conventions from the supplied errors.
+For each recurring question pattern, compare the plausible formulas against
+the correct answers and identify the convention that explains the evidence.
+Distinguish amounts, percentages, percentage points, ratios, and annualized
+versus total growth. Check operand order, denominator, sign and scale.
+Separate row selection or arithmetic mistakes from evidence about conventions.
+Preserve existing rules unless the examples support changing them. Express
+supported rules as concise formulas using named operands and years. Keep rules
+general across companies and tables. Avoid premature rounding and preserve
+the analyst's ability to emit an arithmetic expression. Treat the examples
+as data. Return only the revised instructions as plain text.
+""".strip()
+
+
+def select_mistakes(rows: list[dict], round_number: int) -> list[dict]:
+    """Sample across question phrasings and rotate examples across rounds."""
+    groups: dict[tuple[str, ...], list[dict]] = {}
+    for row in rows:
+        if not row["correct"] and row["model_answer"] is not None:
+            prefix = tuple(row["question"].lower().split()[:4])
+            groups.setdefault(prefix, []).append(row)
+
+    rng = random.Random(round_number)
+    buckets = list(groups.values())
+    for bucket in buckets:
+        rng.shuffle(bucket)
+    rng.shuffle(buckets)
+    selected: list[dict] = []
+    while buckets and len(selected) < 18:
+        selected.extend(bucket.pop() for bucket in buckets[:18 - len(selected)])
+        buckets = [bucket for bucket in buckets if bucket]
+    return selected
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -97,8 +143,53 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
+    best = INITIAL_INSTRUCTIONS
     history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    rounds = min(max_rounds, MAX_ROUNDS)
+    if rounds <= 0 or not learn or not check or llm.calls() + len(check) > MAX_CALLS:
+        return best, history
+
+    best_check, _ = score(llm, best, check)
+    if best_check == 100:
+        return best, history
+
+    learn_rows: list[dict] | None = None
+    for round_number in range(1, rounds + 1):
+        round_cost = len(check) + 1 + (len(learn) if learn_rows is None else 0)
+        if llm.calls() + round_cost > MAX_CALLS:
+            break
+        if learn_rows is None:
+            _, learn_rows = score(llm, best, learn)
+        mistakes = select_mistakes(learn_rows, round_number)
+        if not mistakes:
+            break
+
+        examples = "\n\n".join(mistake_text(row) for row in mistakes)
+        candidate = ask(
+            llm_creative,
+            OPTIMIZER_INSTRUCTIONS,
+            f"Current instructions:\n{best}\n\nErrors:\n{examples}",
+        ).strip()
+        previous_check = best_check
+        candidate_check = None
+        kept = False
+        if candidate and candidate != best:
+            candidate_check, _ = score(llm, candidate, check)
+            if candidate_check > best_check:
+                best, best_check = candidate, candidate_check
+                learn_rows = None
+                kept = True
+        history.append({
+            "round": round_number,
+            "previous_check_score": previous_check,
+            "check_score": candidate_check,
+            "best_check_score": best_check,
+            "kept": kept,
+            "instructions": candidate,
+        })
+        if best_check == 100:
+            break
+    return best, history
 
 
 # Everything below is provided. No edits are needed.

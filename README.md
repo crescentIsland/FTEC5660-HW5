@@ -63,8 +63,8 @@ echo "DEEPSEEK_API_KEY=your_key_here" > .env
 python3 hw5.py --desk public_desk
 ```
 
-The starter runs as it is, without learning anything. It prints the score of
-`INITIAL_INSTRUCTIONS` on `test.json` and writes:
+The runner applies the learning loop, prints its final score on `test.json`,
+and writes:
 
 - `best_instructions.txt`: the instructions your loop kept,
 - `history.csv`: one row per round of your loop,
@@ -108,4 +108,92 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+### Learning loop
+
+```mermaid
+flowchart TD
+    A[Score initial instructions on check] --> B[Answer learn with current best]
+    B --> C[Sample mistakes across question phrasings]
+    C --> D[Optimizer proposes revised instructions]
+    D --> E[Score candidate on check]
+    E --> F{Higher accuracy?}
+    F -->|Yes| G[Keep candidate and refresh learn answers]
+    F -->|No| H[Keep current instructions and reuse learn answers]
+    G --> I{Continue?}
+    H --> I
+    I -->|Yes| B
+    I -->|No| J[Score final instructions on test]
+```
+
+Each round shows the optimizer up to 18 errors, including the report, question,
+predicted number, and expected number. The selector samples across question
+phrasings and varies the examples by round. The optimizer compares plausible
+formulas against the examples and proposes general rules. The analyst uses one
+model call per question to select the operands and write a formula. The provided
+calculator evaluates it, with the numeric reply as a fallback. A candidate
+replaces the current version only when its check accuracy rises. The loop stops
+after at most five rounds, at 100% check accuracy, when no usable mistakes
+remain, or when the remaining call budget cannot cover another round.
+
+### Public desk results
+
+| Check accuracy | Score |
+| --- | --- |
+| Initial instructions | ███████████░░░░░░░░░ 56% |
+| Round 1, candidate kept | ████████████████████ 100% |
+
+The loop stopped after round 1 because the candidate answered all 100 check
+questions correctly. The final instructions answered **99 of 100 test
+questions (99.0%)**. Learning used 281 model calls, and the full run took
+2.1 minutes. See [the round history](history.csv) and
+[the final instructions](best_instructions.txt).
+
+The optimizer learned to express ordinary changes as percentages relative to
+the starting value, multi-year growth as a compound annual growth rate, and
+changes in a share as percentage-point differences. The specific formulas
+state the starting-year denominator and preserve the sign. One wording issue
+is that the summary rule says “share” questions yield percentage points.
+The specific rule correctly applies to a **change** in share. A single
+year's share would instead be a percentage.
+
+The remaining error was **T067**, which asked for the change in cash flows
+from operating activities from 2018 to 2019. Applying the learned rule to
+the two values gives `(47112 - 60710) / 60710 * 100 ≈ -22.3983`. The runner
+recorded an empty answer, so the question received zero credit. The answer
+function returns no value when it cannot obtain a finite number from either
+the formula or the numeric fallback. The results file records the parsed
+answer, so it does not establish which part of the model reply failed.
+
+## Self-reflection
+
+### Spell out what a good answer means
+
+A question about a change in revenue can reasonably produce either an amount
+or a percentage. I want to make the audience, units, and expected form of the
+answer explicit when I know them. When the convention is unclear, I would ask
+the AI to show how each interpretation changes the result. I can then choose a
+convention and explain it to someone else.
+
+### Treat feedback as evidence
+
+A wrong number can come from a misread row, an arithmetic slip, or a different
+interpretation of the question. I would ask the AI to trace its answer back to
+the table and compare its formula with the expected result across several
+examples. I would use separate questions to decide whether the proposed
+correction generalizes.
+
+### Keep decisions auditable and reversible
+
+The learning loop lets me inspect what changed and return to an earlier
+version. In my own work I would keep the relevant inputs, assumptions, and
+validation results alongside any consequential AI-assisted decision. I would
+delegate repetitive calculations and review the source figures and proposed
+interpretation before sharing a result.
+
+### Practice the judgment I want to keep
+
+For a task I am still learning, I would solve a few examples myself and compare
+my reasoning with the AI's. If I disagree with its result, I want to be able to
+point to the exact row, sign, or assumption that explains the difference.
+Building this agent gives me a concrete habit to carry forward. I can turn an
+intuitive judgment about quality into a check another person can reproduce.
